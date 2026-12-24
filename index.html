@@ -27,6 +27,18 @@ th,td{border-bottom:1px solid #23415f;padding:6px 8px;text-align:left}
 th{color:#8fd3ff;font-weight:600}
 #hud{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);background:rgba(6,16,30,.78);padding:8px 14px;border-radius:10px;font-size:13px;z-index:5;white-space:nowrap}
 #btnPanel{position:fixed;top:12px;left:12px;z-index:5}
+.scroll{overflow-x:auto}
+td,th{font-variant-numeric:tabular-nums}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:12px}
+.tile,.chart{background:#132a44;border-radius:12px;padding:12px 14px}
+.tile b{display:block;font-size:26px;margin:2px 0}
+.tile span,.tile small{color:#a9c1d8;font-size:13px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px}
+.chart h3{margin:0;font-size:15px}
+.chart p{margin:2px 0 6px;font-size:13px;color:#a9c1d8}
+.chart svg{display:block;width:100%;height:auto}
+.chart svg text{fill:#a9c1d8;font-size:11px}
+.chart .tip{min-height:18px;font-size:13px;color:#e6f0fa}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -44,8 +56,8 @@ th{color:#8fd3ff;font-weight:600}
     <h2>Jak grać</h2>
     <ol>
       <li>Usiądź na krześle obrotowym albo stań w wolnej przestrzeni, najlepiej obok czegoś, czego możesz się złapać.</li>
-      <li>Przyciski wybierasz <b>wzrokiem</b>: patrzysz na przycisk, aż wypełni się kółko celownika. Spust kontrolera wybiera od razu.</li>
-      <li>W grze spójrz <b>w dół na konsolę</b>, żeby odkryć symbol. Potem obróć głowę i znajdź światło z tym samym symbolem. Patrz na nie, aż je złapiesz. Im szybciej, tym więcej punktów, a seria bez pomyłek mnoży wynik.</li>
+      <li><b>W menu i przy ocenie samopoczucia</b> celujesz kontrolerem i naciskasz spust. Bez kontrolera (albo gdy leży nieruchomo 8 s) patrzysz na przycisk, aż wypełni się kółko.</li>
+      <li>W grze spójrz <b>w dół na konsolę</b>, żeby odkryć symbol. Potem obróć głowę, znajdź światło z tym samym symbolem i patrz na nie, aż je złapiesz (zawsze wzrokiem). Im szybciej, tym więcej punktów, a seria bez pomyłek mnoży wynik. Po 4 sekundach żółta strzałka pokaże, w którą stronę szukać.</li>
       <li>Co minutę oceniasz samopoczucie w skali 0–10, gdzie <b>10 = świetnie</b>, a 0 = bardzo źle. Przy 5–6 gra zmniejsza kołysanie, a przy 4 i mniej kończy sesję.</li>
       <li><b>GRIP</b> (boczny przycisk kontrolera) to natychmiastowy STOP: kołysanie płynnie wygasa.</li>
     </ol>
@@ -58,8 +70,14 @@ th{color:#8fd3ff;font-weight:600}
       <button id="btnRename">Zmień nazwę</button>
     </div>
 
-    <h2>Historia treningów</h2>
-    <table id="hist"></table>
+    <h2>Jak Ci idzie</h2>
+    <div id="tiles" class="tiles"></div>
+    <div id="charts" class="charts"></div>
+    <h2>Podsumowanie według poziomu</h2>
+    <div class="scroll"><table id="byLevel"></table></div>
+
+    <h2>Ostatnie treningi</h2>
+    <div class="scroll"><table id="hist"></table></div>
     <button id="btnCsv">Eksportuj CSV</button>
 
     <h2>Bezpieczeństwo</h2>
@@ -379,13 +397,17 @@ setReticle(0, false);
 const ray = new THREE.Raycaster(); ray.far = 25;
 const camPos = new THREE.Vector3(), camDir = new THREE.Vector3();
 let gazeTarget = null, gazeTime = 0;
+function castRay(filter) {
+  const list = interactables.filter(it => it.active() && isVisible(it.obj) && filter(it));
+  const hits = list.length ? ray.intersectObjects(list.map(it => it.obj), false) : [];
+  return hits.length ? { it: list.find(i => i.obj === hits[0].object), dist: hits[0].distance } : null;
+}
 function updateGaze(dt) {
+  const ptr = activePointer();
   camera.getWorldPosition(camPos); camera.getWorldDirection(camDir);
   ray.set(camPos, camDir);
-  const list = [];
-  for (const it of interactables) if (it.active() && isVisible(it.obj)) list.push(it.obj);
-  const hits = list.length ? ray.intersectObjects(list, false) : [];
-  const it = hits.length ? interactables.find(i => i.obj === hits[0].object) : null;
+  const hit = ptr ? null : castRay(() => true), it = hit ? hit.it : null;
+  retP.mesh.visible = !ptr;
   if (it !== gazeTarget) {
     if (gazeTarget && gazeTarget.onHover) gazeTarget.onHover(false);
     gazeTarget = it; gazeTime = 0;
@@ -396,9 +418,89 @@ function updateGaze(dt) {
     setReticle(Math.min(1, gazeTime / gazeTarget.dwell), true);
     if (gazeTime >= gazeTarget.dwell) activate(gazeTarget);
   } else setReticle(0, !!gazeTarget);
+  updatePointer(ptr);
 }
 function activate(it) { it.fired = true; setReticle(0, true); it.onActivate(); }
 function onSelect() { if (gazeTarget && !gazeTarget.fired) activate(gazeTarget); }
+
+/* ================= Kontrolery ================= */
+const POINTER_IDLE = 8; // s bez ruchu = kontroler odłożony, wraca sterowanie wzrokiem
+let lastPtr = null, ptrTarget = null;
+const pointers = [0, 1].map(i => {
+  const c = renderer.xr.getController(i); player.add(c);
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.018, 0.09, 4, 10).rotateX(Math.PI / 2), new THREE.MeshLambertMaterial({ color: 0x2b3440 }));
+  body.position.z = 0.05;
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.0025, 0.0025, 1, 6).rotateX(Math.PI / 2).translate(0, 0, -0.5),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.6, depthWrite: false }));
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(0.012, 10, 8), new THREE.MeshBasicMaterial({ color: 0x4fe38a, depthTest: false, transparent: true }));
+  dot.renderOrder = 998;
+  c.add(body, beam, dot);
+  const P = { c, body, beam, dot, src: null, idle: 0, pos: new THREE.Vector3(), quat: new THREE.Quaternion() };
+  body.visible = beam.visible = dot.visible = false;
+  c.addEventListener('connected', (e) => {
+    const d = e.data, hand = d.hand || (d.profiles || []).some(x => x.includes('hand'));
+    P.src = d.targetRayMode === 'tracked-pointer' && d.gamepad && !hand ? d : null; P.idle = 0;
+  });
+  c.addEventListener('disconnected', () => { P.src = null; });
+  return P;
+});
+function trackPointers(dt) {
+  for (const P of pointers) {
+    if (!P.src) continue;
+    if (P.c.position.distanceTo(P.pos) > 0.002 || P.c.quaternion.angleTo(P.quat) > 0.01) {
+      P.idle = 0; P.pos.copy(P.c.position); P.quat.copy(P.c.quaternion);
+    } else P.idle += dt;
+  }
+}
+function activePointer() {
+  // promień działa tylko na panelach; w samej grze światła łapie się wzrokiem
+  if (!renderer.xr.isPresenting || !['menu', 'summary', 'baseline', 'comfort'].includes(state)) return null;
+  const ok = P => P && P.src && P.c.visible && P.idle < POINTER_IDLE;
+  if (ok(lastPtr)) return lastPtr;
+  return pointers.find(P => ok(P) && P.src.handedness === 'right') || pointers.find(ok) || null;
+}
+function pointerHit(P) {
+  P.c.updateWorldMatrix(true, false);
+  ray.ray.origin.setFromMatrixPosition(P.c.matrixWorld);
+  ray.ray.direction.set(0, 0, -1).transformDirection(P.c.matrixWorld);
+  return castRay(() => true);
+}
+function updatePointer(ptr) {
+  const hit = ptr ? pointerHit(ptr) : null, it = hit ? hit.it : null;
+  for (const P of pointers) {
+    P.body.visible = !!P.src && !!ptr; P.beam.visible = P === ptr; P.dot.visible = P === ptr && !!hit;
+    if (P === ptr) { const d = hit ? hit.dist : 2.5; P.beam.scale.z = d; P.dot.position.z = -d; }
+  }
+  if (it !== ptrTarget) {
+    if (ptrTarget && ptrTarget.onHover) ptrTarget.onHover(false);
+    ptrTarget = it; if (it && it.onHover) it.onHover(true);
+  }
+}
+function pulse(P, v, ms) { try { const h = P.src.gamepad.hapticActuators; if (h && h[0]) h[0].pulse(v, ms); } catch (e) {} }
+function onXRSelect(e) {
+  const P = pointers.find(q => q.src && q.src === e.inputSource);
+  if (P) { P.idle = 0; lastPtr = P; }
+  if (!P || !activePointer()) { onSelect(); return; }
+  const hit = pointerHit(P);
+  if (hit) { pulse(P, 0.5, 40); hit.it.onActivate(); }
+}
+
+/* strzałka do szukanego światła, gdy przez chwilę nie widać go w polu widzenia */
+const HINT_AFTER = 4, hintV = new THREE.Vector3(), FWD = new THREE.Vector3(0, 0, -1);
+const hintShape = new THREE.Shape([[0.06, 0], [0.015, 0.032], [0.015, 0.012], [-0.05, 0.012], [-0.05, -0.012], [0.015, -0.012], [0.015, -0.032]].map(q => new THREE.Vector2(q[0], q[1])));
+const hint = new THREE.Mesh(new THREE.ShapeGeometry(hintShape), new THREE.MeshBasicMaterial({ color: 0xffd23f, depthTest: false, transparent: true, side: THREE.DoubleSide }));
+hint.renderOrder = 999; hint.visible = false; camera.add(hint);
+function updateHint() {
+  hint.visible = false;
+  if (state !== 'play' || !S.revealed) return;
+  const o = orbs.find(q => q.active && q.g.visible && q.sym === S.target);
+  if (!o) { S.revealed = false; drawConsole(); return; } // zabezpieczenie: cel musi istnieć
+  if (S.playTime - S.revealAt < HINT_AFTER) return;
+  o.g.getWorldPosition(hintV); camera.worldToLocal(hintV);
+  if (hintV.angleTo(FWD) < 25 * DEG) return;
+  const a = hintV.z > 0 ? (hintV.x >= 0 ? 0 : Math.PI) : Math.atan2(hintV.y, hintV.x);
+  hint.position.set(Math.cos(a) * 0.17, Math.sin(a) * 0.17, -1); hint.rotation.z = a; hint.visible = true;
+}
 
 /* ================= Dźwięk ================= */
 let actx = null, master = null, ambGain = null, ambFilter = null;
@@ -423,6 +525,12 @@ function beep(f, d = 0.1, type = 'sine', v = 0.12, f2 = null, delay = 0) {
   if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + d);
   g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v, t + 0.012); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
   o.connect(g).connect(master); o.start(t); o.stop(t + d + 0.03);
+}
+
+function stageSound() { [523, 659, 784].forEach((f, i) => beep(f, 0.35, 'triangle', 0.13, null, i * 0.13)); }
+function finishSound() {
+  [523, 659, 784, 1047].forEach((f, i) => beep(f, 0.3, 'triangle', 0.15, null, i * 0.16));
+  [523, 659, 784, 1047].forEach(f => beep(f, 1.4, 'triangle', 0.08, null, 0.68));
 }
 
 /* ================= Ruch łodzi ================= */
@@ -524,23 +632,23 @@ function setOrbSym(o, i) {
 }
 function dirOf(yaw, pitch) { return new THREE.Vector3(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)); }
 function placeOrb(o) {
-  let yaw = 0, pitch = 0;
-  for (let k = 0; k < 40; k++) {
-    const side = Math.random() < 0.5 ? -1 : 1;
-    yaw = side * rand(35, 150) * DEG; pitch = rand(-15, 25) * DEG;
-    const d = dirOf(yaw, pitch); let ok = true;
-    for (const q of orbs) { if (q === o || !q.active) continue; if (d.angleTo(dirOf(q.yaw, q.pitch)) < 28 * DEG) { ok = false; break; } }
-    if (ok) break;
+  // najlepsze z 60 losowań: światła nie mogą się nawzajem zasłaniać
+  let best = -1;
+  for (let k = 0; k < 60; k++) {
+    const y = (Math.random() < 0.5 ? -1 : 1) * rand(35, 120) * DEG, p = rand(-12, 28) * DEG, d = dirOf(y, p);
+    let sep = Infinity;
+    for (const q of orbs) if (q !== o && q.active) sep = Math.min(sep, d.angleTo(dirOf(q.yaw, q.pitch)));
+    if (sep > best) { best = sep; o.yaw = y; o.pitch = p; }
+    if (sep > 28 * DEG) break;
   }
-  o.yaw = yaw; o.pitch = pitch;
-  o.base.copy(dirOf(yaw, pitch)).multiplyScalar(rand(2.3, 3.1));
+  o.base.copy(dirOf(o.yaw, o.pitch)).multiplyScalar(rand(2.3, 3.1));
 }
 function freeSym(except) {
   const used = new Set(orbs.filter(q => q.active && q !== except).map(q => q.sym));
   const free = SYMS.map((_, i) => i).filter(i => !used.has(i));
   return free[Math.floor(Math.random() * free.length)];
 }
-function activateOrb(o) { o.active = true; o.state = 'idle'; o.g.scale.setScalar(1); setOrbSym(o, freeSym(o)); placeOrb(o); }
+function activateOrb(o) { o.active = true; o.g.visible = ['countdown', 'play', 'comfort'].includes(state); o.state = 'idle'; o.g.scale.setScalar(1); setOrbSym(o, freeSym(o)); placeOrb(o); }
 function resetOrbs() { for (const o of orbs) { o.active = false; o.g.visible = false; } }
 function ensureOrbCount() {
   const want = Math.min(7, 4 + Math.floor((S ? S.hits : 0) / 6));
@@ -552,6 +660,8 @@ function ensureOrbCount() {
 const menuRoot = new THREE.Group(); taskAnchor.add(menuRoot);
 const menuBg = makePanel(1.6, 1.0, 1024, 640); menuRoot.add(menuBg.mesh);
 const menuButtons = new THREE.Group(); menuRoot.add(menuButtons);
+const progP = makePanel(1.0, 1.0, 768, 768);
+progP.mesh.position.set(-1.28, 0, 0.3); progP.mesh.rotation.y = 0.55; menuRoot.add(progP.mesh);
 const summaryButtons = new THREE.Group(); menuRoot.add(summaryButtons);
 function placeBtn(b, parent, x, y) { b.mesh.position.set(x, y, 0.01); parent.add(b.mesh); return b; }
 
@@ -580,7 +690,7 @@ function drawComfortBg() {
   font(ctx, 22); ctx.fillStyle = '#a9c1d8';
   ctx.fillText('10 = świetnie  ·  7 = lekki dyskomfort  ·  4 = mdłości (koniec)  ·  0 = bardzo źle', pw / 2, 100);
   font(ctx, 20); ctx.fillStyle = '#7f9ab3';
-  ctx.fillText('Patrz na liczbę, aż wypełni się kółko', pw / 2, ph - 34);
+  ctx.fillText('Wskaż kontrolerem i naciśnij spust albo patrz na liczbę', pw / 2, ph - 34);
   tex.needsUpdate = true;
 }
 
@@ -615,6 +725,17 @@ function calibrate() {
   layout();
 }
 
+const avgOf = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+const num = (v, d = 1) => v == null ? '—' : v.toFixed(d).replace('.', ',');
+const during = s => s.ratings.slice(1);           // oceny w trakcie (bez oceny przed startem)
+const lowMood = s => during(s).length ? Math.min(...during(s)) : null;
+const METRICS = [
+  { t: 'Poziom kołysania', d: 'wyżej = mocniejsze kołysanie', f: s => s.level, max: 10, dec: 0 },
+  { t: 'Najniższe samopoczucie w sesji', d: '10 = świetnie, 0 = bardzo źle', f: lowMood, max: 10, dec: 0 },
+  { t: 'Średni czas szukania (s)', d: 'niżej = szybciej znajdujesz światła', f: s => s.hits ? s.avgFind : null, dec: 1 },
+  { t: 'Punkty na minutę', d: 'wyżej = lepiej', f: s => s.played >= 20 ? s.score / s.played * 60 : null, dec: 0 }
+];
+
 /* ================= Stan gry ================= */
 let state = 'menu', S = null;
 const mult = (c) => 1 + Math.min(Math.max(c - 1, 0), 10) * 0.2;
@@ -623,7 +744,7 @@ function fmtTime(s) { s = Math.max(0, Math.ceil(s)); return Math.floor(s / 60) +
 function setState(s) {
   state = s;
   menuRoot.visible = (s === 'menu' || s === 'summary');
-  menuButtons.visible = s === 'menu';
+  menuButtons.visible = progP.mesh.visible = s === 'menu';
   summaryButtons.visible = s === 'summary';
   const inGame = ['countdown', 'play', 'comfort', 'stopping', 'baseline'].includes(s);
   consoleGroup.visible = inGame; pedestal.visible = inGame && (eyeH - 0.52) > 0.3;
@@ -646,7 +767,7 @@ function startSession() {
   setState('baseline');
   showComfort('Jak się czujesz PRZED treningiem?');
 }
-function showComfort(title) { comfortTitle = title; drawComfortBg(); comfortRoot.visible = true; drawConsole(); beep(523, 0.12, 'sine', 0.1); }
+function showComfort(title) { comfortTitle = title; drawComfortBg(); comfortRoot.visible = true; drawConsole(); if (state === 'comfort') stageSound(); else beep(523, 0.12, 'sine', 0.1); }
 function onComfort(v) {
   comfortRoot.visible = false;
   if (state === 'baseline') {
@@ -668,7 +789,7 @@ function onComfort(v) {
 }
 function reveal() {
   S.revealed = true; S.revealAt = S.playTime;
-  const cands = orbs.filter(o => o.active && o.state === 'idle' && o.sym !== S.target);
+  const cands = orbs.filter(o => o.active && o.g.visible && o.state === 'idle' && o.sym !== S.target);
   const pick = cands.length ? cands[Math.floor(Math.random() * cands.length)] : orbs.find(o => o.active);
   S.target = pick.sym;
   beep(660, 0.08, 'triangle', 0.1);
@@ -694,7 +815,7 @@ function endSession(reason) {
   if (!S) return;
   S.reason = reason; motion.target = 0; comfortRoot.visible = false;
   S.stopT = 2.6; setState('stopping');
-  beep(523, 0.3, 'sine', 0.1, 262);
+  if (reason === 'koniec') finishSound(); else beep(523, 0.5, 'sine', 0.12, 262);
 }
 function emergencyStop() {
   if (state === 'baseline') { comfortRoot.visible = false; setState('menu'); return; }
@@ -738,6 +859,7 @@ function leaderboard(L) {
   return store.profiles.filter(p => p.best[L]).map(p => ({ name: p.name, score: p.best[L] })).sort((a, b) => b.score - a.score).slice(0, 5);
 }
 function refreshMenu() {
+  drawVRProgress();
   const p = prof();
   bPlayer.setLabel('Gracz: ' + p.name);
   bWorld.setLabel('Świat: ' + (store.settings.world === 'sky' ? 'Niebo' : 'Motorówka'));
@@ -766,7 +888,7 @@ function refreshMenu() {
     ctx.fillText((i + 1) + '. ' + r.name, x1, y); ctx.textAlign = 'right'; ctx.fillText(String(r.score), MX(0.72), y); ctx.textAlign = 'left'; y += 30;
   });
   ctx.textAlign = 'center'; ctx.fillStyle = '#7f9ab3'; font(ctx, 18);
-  ctx.fillText('Patrz na przycisk, aby wybrać  ·  spust = szybki wybór  ·  GRIP = STOP', 512, 612);
+  ctx.fillText('Kontroler: wskaż i naciśnij spust  ·  bez kontrolera: patrz na przycisk  ·  GRIP = STOP', 512, 612);
   menuBg.tex.needsUpdate = true;
 }
 function drawSummary(s) {
@@ -897,7 +1019,9 @@ renderer.setAnimationLoop(() => {
   updateGame(dt);
   updateOrbs(dt);
   updateWorld(dt);
+  trackPointers(dt);
   updateGaze(dt);
+  updateHint();
   renderer.render(scene, camera);
 });
 
@@ -913,7 +1037,7 @@ async function enterVR() {
     const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
     await renderer.xr.setSession(session);
     mode = 'xr'; overlay.hidden = true; hud.hidden = true; btnPanel.hidden = true;
-    session.addEventListener('select', onSelect);
+    session.addEventListener('select', onXRSelect);
     session.addEventListener('squeeze', emergencyStop);
     session.addEventListener('end', () => {
       emergencyStop(); motion.intensity = 0; mode = 'overlay'; overlay.hidden = false;
@@ -997,7 +1121,87 @@ addEventListener('resize', () => {
 })();
 
 /* ================= Panel HTML: gracze, historia, CSV ================= */
+function niceMax(v) { const p = Math.pow(10, Math.floor(Math.log10(v))); return [1, 2, 4, 5, 10].map(k => k * p).find(k => k >= v); }
+function shortDate(d) { const x = new Date(d); return x.getDate() + '.' + String(x.getMonth() + 1).padStart(2, '0'); }
+function seriesOf(m, ss) {
+  const v = ss.map(m.f), ok = v.filter(x => x != null);
+  return { v, ok, max: m.max || (ok.length ? niceMax(Math.max(...ok, 1)) : 1) };
+}
+function drawCharts(ss) {
+  const box = document.getElementById('charts'); box.innerHTML = '';
+  if (!ss.length) { box.innerHTML = '<p class="muted">Wykresy pojawią się po pierwszym treningu.</p>'; return; }
+  const W = 340, H = 150, L = 34, Rt = 30, T = 12, B = 22, n = ss.length;
+  const x = i => n === 1 ? (L + W - Rt) / 2 : L + i * (W - L - Rt) / (n - 1);
+  for (const m of METRICS) {
+    const { v, ok, max } = seriesOf(m, ss), y = q => T + (1 - q / max) * (H - T - B);
+    let g = '';
+    for (const k of [0, max / 2, max]) g += `<line x1="${L}" x2="${W - Rt}" y1="${y(k)}" y2="${y(k)}" stroke="#27466a"/><text x="${L - 6}" y="${y(k) + 4}" text-anchor="end">${num(k, k % 1 ? 1 : 0)}</text>`;
+    let path = '', pen = false;
+    v.forEach((q, i) => { if (q == null) { pen = false; return; } path += (pen ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(q).toFixed(1); pen = true; });
+    g += `<path d="${path}" fill="none" stroke="#5aa9f0" stroke-width="2" stroke-linejoin="round"/>`;
+    v.forEach((q, i) => { if (q != null) g += `<circle cx="${x(i)}" cy="${y(q)}" r="4" fill="#5aa9f0" stroke="#132a44" stroke-width="2"/>`; });
+    const li = v.reduce((a, q, i) => q != null ? i : a, -1);
+    if (li >= 0) g += `<text x="${x(li) + 7}" y="${y(v[li]) + 4}" style="fill:#e6f0fa;font-weight:700">${num(v[li], m.dec)}</text>`;
+    g += `<text x="${x(0)}" y="${H - 5}" text-anchor="${n === 1 ? 'middle' : 'start'}">${shortDate(ss[0].date)}</text>`;
+    if (n > 1) g += `<text x="${x(n - 1)}" y="${H - 5}" text-anchor="end">${shortDate(ss[n - 1].date)}</text>`;
+    g += `<line class="cur" y1="${T}" y2="${H - B}" stroke="#a9c1d8" visibility="hidden"/>`;
+    const el = document.createElement('div'); el.className = 'chart';
+    el.innerHTML = `<h3>${m.t}</h3><p>${m.d}</p><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${m.t}">${g}</svg><div class="tip"></div>`;
+    const svg = el.querySelector('svg'), cur = el.querySelector('.cur'), tip = el.querySelector('.tip');
+    svg.onpointermove = (e) => {
+      const r = svg.getBoundingClientRect(), px = (e.clientX - r.left) / r.width * W;
+      const i = n === 1 ? 0 : clamp(Math.round((px - L) / (W - L - Rt) * (n - 1)), 0, n - 1);
+      cur.setAttribute('x1', x(i)); cur.setAttribute('x2', x(i)); cur.setAttribute('visibility', 'visible');
+      tip.textContent = `${shortDate(ss[i].date)} · poziom ${ss[i].level} · ${v[i] == null ? 'brak danych' : num(v[i], m.dec)}`;
+    };
+    svg.onpointerleave = () => { cur.setAttribute('visibility', 'hidden'); tip.textContent = ''; };
+    box.appendChild(el);
+  }
+}
+function drawProgress() {
+  const p = prof(), all = p.sessions, sum = f => all.reduce((a, s) => a + f(s), 0);
+  const hits = sum(s => s.hits), miss = sum(s => s.misses), done = all.filter(s => s.reason === 'koniec').length;
+  const mood = avgOf(all.slice(-5).flatMap(during));
+  const tiles = [
+    ['Treningi', all.length, all.length ? 'ukończone: ' + done : 'jeszcze żadnego'],
+    ['Łączny czas', Math.round(sum(s => s.played) / 60) + ' min', 'czas gry'],
+    ['Seria dni', streak(p), 'dni z rzędu'],
+    ['Samopoczucie', num(mood), 'średnia z 5 ostatnich'],
+    ['Celność', hits + miss ? Math.round(100 * hits / (hits + miss)) + '%' : '—', hits + ' trafień']
+  ];
+  document.getElementById('tiles').innerHTML = tiles.map(t => `<div class="tile"><span>${t[0]}</span><b>${t[1]}</b><small>${t[2]}</small></div>`).join('');
+  drawCharts(all.slice(-20));
+  const levels = [...new Set(all.map(s => s.level))].sort((a, b) => a - b);
+  document.getElementById('byLevel').innerHTML = '<tr><th>Poziom</th><th>Treningi</th><th>Ukończone</th><th>Czas</th><th>Rekord</th><th>Śr. szukanie</th><th>Śr. samopoczucie</th></tr>' +
+    (levels.length ? levels.map(l => {
+      const q = all.filter(s => s.level === l), h = q.reduce((a, s) => a + s.hits, 0);
+      return `<tr><td>${l} · ${LEVEL_NAMES[l]}</td><td>${q.length}</td><td>${q.filter(s => s.reason === 'koniec').length}</td><td>${fmtTime(q.reduce((a, s) => a + s.played, 0))}</td><td>${p.best[l] || '—'}</td><td>${h ? num(q.reduce((a, s) => a + s.avgFind * s.hits, 0) / h) + ' s' : '—'}</td><td>${num(avgOf(q.flatMap(during)))}</td></tr>`;
+    }).join('') : '<tr><td colspan="7" class="muted">Brak treningów.</td></tr>');
+}
+/* skrócona wersja obok menu w goglach */
+function drawVRProgress() {
+  const { ctx, tex } = progP, ss = prof().sessions.slice(-12);
+  ctx.clearRect(0, 0, 768, 768); rr(ctx, 4, 4, 760, 760, 34);
+  ctx.fillStyle = 'rgba(10,25,45,0.9)'; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = '#2f6a9c'; ctx.stroke();
+  ctx.textBaseline = 'middle'; ctx.textAlign = 'center'; ctx.fillStyle = '#fff'; font(ctx, 40, true); ctx.fillText('Jak Ci idzie', 384, 50);
+  font(ctx, 26);
+  if (!ss.length) { ctx.fillStyle = '#a9c1d8'; ctx.fillText('Wykresy pojawią się po pierwszym treningu', 384, 384); tex.needsUpdate = true; return; }
+  METRICS.slice(0, 3).forEach((m, k) => {
+    const { v, max } = seriesOf(m, ss), top = 140 + k * 212, h = 120, x0 = 70, x1 = 660, n = ss.length;
+    const x = i => n === 1 ? (x0 + x1) / 2 : x0 + i * (x1 - x0) / (n - 1), y = q => top + (1 - q / max) * h;
+    ctx.textAlign = 'left'; ctx.fillStyle = '#e6f0fa'; font(ctx, 26, true); ctx.fillText(m.t, x0, top - 34);
+    ctx.lineWidth = 2; ctx.strokeStyle = '#27466a'; ctx.fillStyle = '#a9c1d8'; font(ctx, 20); ctx.textAlign = 'right';
+    for (const q of [0, max]) { ctx.beginPath(); ctx.moveTo(x0, y(q)); ctx.lineTo(x1, y(q)); ctx.stroke(); ctx.fillText(num(q, 0), x0 - 10, y(q)); }
+    ctx.lineWidth = 5; ctx.strokeStyle = ctx.fillStyle = '#5aa9f0'; ctx.beginPath(); let pen = false, li = -1;
+    v.forEach((q, i) => { if (q == null) { pen = false; return; } pen ? ctx.lineTo(x(i), y(q)) : ctx.moveTo(x(i), y(q)); pen = true; li = i; });
+    ctx.stroke();
+    v.forEach((q, i) => { if (q != null) { ctx.beginPath(); ctx.arc(x(i), y(q), 8, 0, TAU); ctx.fill(); } });
+    if (li >= 0) { ctx.textAlign = 'left'; ctx.fillStyle = '#fff'; font(ctx, 28, true); ctx.fillText(num(v[li], m.dec), x(li) + 16, y(v[li])); }
+  });
+  tex.needsUpdate = true;
+}
 function refreshOverlay() {
+  drawProgress();
   const sel = document.getElementById('selProf');
   sel.innerHTML = '';
   store.profiles.forEach((p, i) => { const o = document.createElement('option'); o.value = i; o.textContent = p.name + ' (poz. ' + (p.level || 1) + ')'; sel.appendChild(o); });
@@ -1029,7 +1233,7 @@ document.getElementById('btnCsv').onclick = () => {
 refreshOverlay();
 
 // dostęp do testów
-window.__game = { get state() { return state; }, get S() { return S; }, startSession, onComfort, reveal, orbs, orbPicked, endSession, motion, setWorld, camera, renderer, scene, store };
+window.__game = { pointers, hint, reveal, get ptr() { return activePointer(); }, ensureOrbCount, interactables, refreshOverlay, get state() { return state; }, get S() { return S; }, startSession, onComfort, orbs, orbPicked, endSession, motion, setWorld, camera, renderer, scene, store };
 </script>
 <script>
 setTimeout(function () {
